@@ -72,8 +72,12 @@ class ForwardingTest(unittest.TestCase):
                     ("user@first", "127.0.0.1:30080:inference:8000"),
                     ("user@second", "0.0.0.0:30084:127.0.0.1:8001"),
                 }
-                self.assertEqual({(c["args"][-1], c["args"][-2]) for c in initial}, expected)
+                self.assertEqual(
+                    {(c["args"][-1], c["args"][c["args"].index("-L") + 1]) for c in initial},
+                    expected,
+                )
                 for call in initial:
+                    self.assertEqual(call["args"][-2], "--")
                     self.assertEqual(call["args"].count("-L"), 1)
                     self.assertIn("ControlMaster=no", call["args"])
                     self.assertIn("ControlPath=none", call["args"])
@@ -222,3 +226,137 @@ class ForwardingTest(unittest.TestCase):
             self.assertIn("    User ubuntu\n", cfg)
             self.assertEqual(stat.S_IMODE((ssh_dir / "config").stat().st_mode), 0o600)
             self.assertIn("完成：ssh myalias", res.stdout)
+
+    def test_list_empty_desc_alignment_and_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(REPO_ROOT / "ssh-forward", root)
+            conf = root / "forwards.conf"
+
+            # Absent config returns valid empty JSON array under --json
+            res_empty_json = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "list", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_empty_json.returncode, 0)
+            self.assertEqual(json.loads(res_empty_json.stdout), [])
+
+            conf.write_text(
+                'SSH_HOST=user@host\n'
+                '8080|10.0.0.1|80||0.0.0.0\n'
+                '8081|10.0.0.2|81|web "quoted"\\app|127.0.0.1\n'
+            )
+            res_table = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "list"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_table.returncode, 0)
+            lines = res_table.stdout.splitlines()
+            self.assertEqual(len(lines), 2)
+            # Empty description must render placeholder '-' so bind_host stays in column 6
+            cols0 = lines[0].split()
+            self.assertEqual(cols0, ["user@host", "8080", "10.0.0.1", "80", "-", "0.0.0.0"])
+
+            res_json = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "list", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_json.returncode, 0)
+            items = json.loads(res_json.stdout)
+            self.assertEqual(
+                items,
+                [
+                    {
+                        "ssh_host": "user@host",
+                        "local_port": 8080,
+                        "remote_host": "10.0.0.1",
+                        "remote_port": 80,
+                        "description": "",
+                        "bind_host": "0.0.0.0",
+                    },
+                    {
+                        "ssh_host": "user@host",
+                        "local_port": 8081,
+                        "remote_host": "10.0.0.2",
+                        "remote_port": 81,
+                        "description": 'web "quoted"\\app',
+                        "bind_host": "127.0.0.1",
+                    },
+                ],
+            )
+
+    def test_unknown_subcommand_exit_2_stderr_and_no_restart_atomic_remove(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(REPO_ROOT / "ssh-forward", root)
+            conf = root / "forwards.conf"
+            sys_log = root / "systemctl.log"
+            env = self._create_fake_systemctl(root, sys_log)
+
+            # Help exits 0 to stdout
+            res_help = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "--help"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_help.returncode, 0)
+            self.assertIn("ssh-forward", res_help.stdout)
+            self.assertEqual(res_help.stderr, "")
+
+            # Unknown subcommand exits 2 with error on stderr and empty stdout
+            res_bad = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "bogus-cmd"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_bad.returncode, 2)
+            self.assertEqual(res_bad.stdout, "")
+            self.assertIn("未知子命令", res_bad.stderr)
+
+            # Reject leading '-' host injection to stderr
+            res_flag_host = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "add", "--host", "-oProxyCommand=id", "8080", "127.0.0.1", "80"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_flag_host.returncode, 0)
+            self.assertEqual(res_flag_host.stdout, "")
+            self.assertNotEqual(res_flag_host.stderr.strip(), "")
+
+            # --no-restart skips systemctl restart on add & remove, and remove preserves 0600 atomically
+            res_add = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "add", "--host", "u@h", "--no-restart", "8080", "127.0.0.1", "80", "web"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_add.returncode, 0, res_add.stderr)
+            self.assertFalse(sys_log.exists())
+            self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o600)
+
+            res_rm = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "remove", "--no-restart", "8080"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_rm.returncode, 0, res_rm.stderr)
+            self.assertFalse(sys_log.exists())
+            self.assertEqual(stat.S_IMODE(conf.stat().st_mode), 0o600)
+            self.assertNotIn("8080|", conf.read_text())
+            # No stray temp files left behind
+            self.assertEqual(list(root.glob("forwards.conf.tmp.*")), [])
+
+            # Error on missing port goes to stderr only
+            res_missing = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "remove", "9999"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertEqual(res_missing.stdout, "")
+            self.assertIn("端口不存在", res_missing.stderr)
+
+    def test_run_rejects_out_of_range_port_to_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(REPO_ROOT / "ssh-forward", root)
+            (root / "forwards.conf").write_text("SSH_HOST=u@h\n70000|127.0.0.1|80|bad\n")
+            res = subprocess.run(
+                ["bash", str(root / "ssh-forward"), "run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("端口无效", res.stderr)

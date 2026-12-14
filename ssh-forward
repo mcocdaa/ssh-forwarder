@@ -10,6 +10,17 @@ port_ok() {
     [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
 }
 
+host_ok() {
+    local val="$1"
+    [[ -n "$val" && "$val" != -* && "$val" != *"|"* && ! "$val" =~ [[:space:]] ]]
+}
+
+usage() {
+    echo "ssh-forward {start|stop|restart|status|logs|list [--json]}"
+    echo "ssh-forward add [--host SSH_HOST] [--no-restart] 本地端口 目标地址 目标端口 [备注] [监听地址]"
+    echo "ssh-forward remove [--no-restart] 本地端口"
+}
+
 forward() {
     local ssh_host="$1" spec="$2" child=""
     trap - EXIT
@@ -23,7 +34,7 @@ forward() {
             -o ServerAliveCountMax=3 \
             -o ControlMaster=no \
             -o ControlPath=none \
-            -L "$spec" "$ssh_host" &
+            -L "$spec" -- "$ssh_host" &
         child=$!
         wait "$child" || true
         sleep 5 &
@@ -46,17 +57,28 @@ run() {
         [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
         if [[ "$line" =~ ^SSH_HOST=(.+)$ ]]; then
             current_host="${BASH_REMATCH[1]}"
+            if ! host_ok "$current_host"; then
+                echo "SSH_HOST 无效: $current_host" >&2
+                exit 1
+            fi
             continue
         fi
 
         IFS='|' read -r local_port remote_host remote_port desc bind_host <<< "$line"
-        [[ "$local_port" =~ ^[0-9]+$ ]] || continue
-        [[ -n "$current_host" ]] || { echo "缺少 SSH_HOST"; exit 1; }
+        [[ -n "$current_host" ]] || { echo "缺少 SSH_HOST" >&2; exit 1; }
+        if ! port_ok "$local_port" || ! port_ok "$remote_port"; then
+            echo "端口无效: $local_port -> $remote_port" >&2
+            exit 1
+        fi
+        if ! host_ok "$remote_host"; then
+            echo "目标地址无效: $remote_host" >&2
+            exit 1
+        fi
 
         bind_host=${bind_host:-127.0.0.1}
         case "$bind_host" in
             127.0.0.1|0.0.0.0) ;;
-            *) echo "监听地址无效: $bind_host"; exit 1 ;;
+            *) echo "监听地址无效: $bind_host" >&2; exit 1 ;;
         esac
 
         hosts+=("$current_host")
@@ -64,7 +86,7 @@ run() {
         echo "[$current_host] $bind_host:$local_port -> $remote_host:$remote_port ($desc)"
     done < "$CONF"
 
-    [[ ${#forwards[@]} -gt 0 ]] || { echo "没有有效的转发规则"; exit 1; }
+    [[ ${#forwards[@]} -gt 0 ]] || { echo "没有有效的转发规则" >&2; exit 1; }
     trap 'kill "${workers[@]}" 2>/dev/null || true; wait || true' EXIT
     trap 'exit 0' INT TERM
     local i
@@ -77,59 +99,88 @@ run() {
 }
 
 add() {
-    local ssh_host=""
-    if [[ "${1:-}" == "--host" || "${1:-}" == "-H" ]]; then
-        ssh_host=${2:?缺少 SSH_HOST}
-        shift 2
-    fi
+    local ssh_host="" no_restart=false
+    local -a positional=()
 
-    local lp=${1:?本地端口}
-    local host=${2:?目标地址}
-    local rp=${3:?目标端口}
-    local desc=${4:-}
-    local bind_host=${5:-}
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --host|-H)
+                [[ $# -ge 2 ]] || { echo "缺少 SSH_HOST" >&2; exit 1; }
+                ssh_host="$2"
+                shift 2
+                ;;
+            --no-restart)
+                no_restart=true
+                shift
+                ;;
+            --)
+                shift
+                positional+=("$@")
+                break
+                ;;
+            -*)
+                echo "未知选项: $1" >&2
+                exit 2
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    local lp="${positional[0]:-}"
+    local host="${positional[1]:-}"
+    local rp="${positional[2]:-}"
+    local desc="${positional[3]:-}"
+    local bind_host="${positional[4]:-}"
+
+    if [[ -z "$lp" || -z "$host" || -z "$rp" ]]; then
+        echo "用法: ssh-forward add [--host SSH_HOST] [--no-restart] 本地端口 目标地址 目标端口 [备注] [监听地址]" >&2
+        exit 2
+    fi
 
     if ! port_ok "$lp" || ! port_ok "$rp"; then
-        echo "端口无效"
+        echo "端口无效" >&2
         exit 1
     fi
 
-    if [[ -n "$ssh_host" && ( "$ssh_host" == *"|"* || "$ssh_host" =~ [[:space:]] ) ]]; then
-        echo "SSH_HOST 不能包含 '|' 或空白字符"
+    if [[ -n "$ssh_host" ]] && ! host_ok "$ssh_host"; then
+        echo "SSH_HOST 不能以 '-' 开头，也不能包含 '|' 或空白字符" >&2
         exit 1
     fi
 
-    if [[ "$host" == *"|"* || "$host" =~ [[:space:]] ]]; then
-        echo "目标地址不能包含 '|' 或空白字符"
+    if ! host_ok "$host"; then
+        echo "目标地址不能以 '-' 开头，也不能包含 '|' 或空白字符" >&2
         exit 1
     fi
 
     if [[ "$desc" == *"|"* || "$desc" == *$'\n'* || "$desc" == *$'\r'* ]]; then
-        echo "备注不能包含 '|' 或换行符"
+        echo "备注不能包含 '|' 或换行符" >&2
         exit 1
     fi
 
     if [[ -n "$bind_host" ]]; then
         case "$bind_host" in
             127.0.0.1|0.0.0.0) ;;
-            *) echo "监听地址无效: $bind_host"; exit 1 ;;
+            *) echo "监听地址无效: $bind_host" >&2; exit 1 ;;
         esac
     fi
 
     if [[ ! -f "$CONF" ]]; then
         if [[ -z "$ssh_host" ]]; then
-            echo "forwards.conf 不存在，首次添加规则请使用 --host 指定 SSH_HOST"
+            echo "forwards.conf 不存在，首次添加规则请使用 --host 指定 SSH_HOST" >&2
             exit 1
         fi
-        : > "$CONF"
+        (umask 077; : > "$CONF")
         chmod 600 "$CONF"
     elif [[ -z "$ssh_host" ]] && ! grep -q '^SSH_HOST=' "$CONF"; then
-        echo "forwards.conf 中缺少 SSH_HOST，请使用 --host 指定 SSH_HOST"
+        echo "forwards.conf 中缺少 SSH_HOST，请使用 --host 指定 SSH_HOST" >&2
         exit 1
     fi
 
     if grep -q "^${lp}|" "$CONF"; then
-        echo "端口 $lp 已存在"
+        echo "端口 $lp 已存在" >&2
         exit 1
     fi
 
@@ -146,14 +197,46 @@ add() {
     else
         echo "$lp|$host|$rp|$desc" >> "$CONF"
     fi
-    systemctl restart "$SERVICE"
+
+    if ! $no_restart; then
+        systemctl restart "$SERVICE"
+    fi
 }
 
 remove() {
-    local port=${1:?本地端口}
+    local no_restart=false
+    local -a positional=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-restart)
+                no_restart=true
+                shift
+                ;;
+            --)
+                shift
+                positional+=("$@")
+                break
+                ;;
+            -*)
+                echo "未知选项: $1" >&2
+                exit 2
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    local port="${positional[0]:-}"
+    if [[ -z "$port" ]]; then
+        echo "用法: ssh-forward remove [--no-restart] 本地端口" >&2
+        exit 2
+    fi
 
     if ! port_ok "$port"; then
-        echo "端口无效"
+        echo "端口无效" >&2
         exit 1
     fi
 
@@ -163,35 +246,108 @@ remove() {
     fi
 
     if ! grep -q "^${port}|" "$CONF"; then
-        echo "端口不存在"
+        echo "端口不存在" >&2
         exit 1
     fi
 
-    sed -i "/^${port}|/d" "$CONF"
-    systemctl restart "$SERVICE"
+    local tmp_conf
+    tmp_conf="$(umask 077; mktemp "${CONF}.tmp.XXXXXX")"
+    chmod 600 "$tmp_conf"
+    if ! awk -F'|' -v p="$port" '$1 != p' "$CONF" > "$tmp_conf"; then
+        rm -f "$tmp_conf"
+        exit 1
+    fi
+    mv -f "$tmp_conf" "$CONF"
+
+    if ! $no_restart; then
+        systemctl restart "$SERVICE"
+    fi
 }
 
 list() {
+    local as_json=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json)
+                as_json=true
+                shift
+                ;;
+            *)
+                echo "未知选项: $1" >&2
+                exit 2
+                ;;
+        esac
+    done
+
     if [[ ! -f "$CONF" ]]; then
-        echo "暂无转发规则 (forwards.conf 未创建)"
+        if $as_json; then
+            echo "[]"
+        else
+            echo "暂无转发规则 (forwards.conf 未创建)"
+        fi
         return 0
     fi
 
-    local rows
-    rows=$(awk -F'|' '
+    if $as_json; then
+        awk -F'|' '
+            function jesc(s,    out) {
+                out = s
+                gsub(/\\/, "\\\\", out)
+                gsub(/"/, "\\\"", out)
+                gsub(/\t/, "\\t", out)
+                gsub(/\r/, "", out)
+                return out
+            }
+            BEGIN { count = 0; printf "[" }
+            { sub(/\r$/, "") }
+            /^SSH_HOST=/ { host = substr($0, 10); next }
+            /^[0-9]+\|/ {
+                bind = ($5 != "" ? $5 : "127.0.0.1")
+                if (count > 0) printf ","
+                printf "\n  {\"ssh_host\":\"%s\",\"local_port\":%d,\"remote_host\":\"%s\",\"remote_port\":%d,\"description\":\"%s\",\"bind_host\":\"%s\"}",
+                    jesc(host), $1 + 0, jesc($2), $3 + 0, jesc($4), jesc(bind)
+                count++
+            }
+            END {
+                if (count > 0) printf "\n"
+                printf "]\n"
+            }
+        ' "$CONF"
+        return 0
+    fi
+
+    local table
+    table=$(awk -F'|' '
+        { sub(/\r$/, "") }
         /^SSH_HOST=/ { host = substr($0, 10); next }
         /^[0-9]+\|/ {
-            bind = ($5 != "" ? $5 : "127.0.0.1")
-            printf "%s|%s|%s|%s|%s|%s\n", host, $1, $2, $3, $4, bind
+            n++
+            h[n]  = (host != "" ? host : "-")
+            lp[n] = $1
+            rh[n] = $2
+            rp[n] = $3
+            ds[n] = ($4 != "" ? $4 : "-")
+            bh[n] = ($5 != "" ? $5 : "127.0.0.1")
+            if (length(h[n])  > w1) w1 = length(h[n])
+            if (length(lp[n]) > w2) w2 = length(lp[n])
+            if (length(rh[n]) > w3) w3 = length(rh[n])
+            if (length(rp[n]) > w4) w4 = length(rp[n])
+            if (length(ds[n]) > w5) w5 = length(ds[n])
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                printf "%-*s  %-*s  %-*s  %-*s  %-*s  %s\n",
+                    w1, h[i], w2, lp[i], w3, rh[i], w4, rp[i], w5, ds[i], bh[i]
+            }
         }
     ' "$CONF")
 
-    if [[ -z "$rows" ]]; then
+    if [[ -z "$table" ]]; then
         echo "暂无转发规则"
         return 0
     fi
 
-    printf '%s\n' "$rows" | column -s '|' -t
+    printf '%s\n' "$table"
 }
 
 case "${1:-help}" in
@@ -199,12 +355,13 @@ case "${1:-help}" in
     start|stop|restart) systemctl "$1" "$SERVICE" ;;
     status) systemctl --no-pager status "$SERVICE" ;;
     logs) journalctl -fu "$SERVICE" ;;
-    list) list ;;
+    list) shift; list "$@" ;;
     add) shift; add "$@" ;;
     remove|delete|del) shift; remove "$@" ;;
+    -h|--help|help) usage ;;
     *)
-        echo "ssh-forward {start|stop|restart|status|logs|list}"
-        echo "ssh-forward add [--host SSH_HOST] 本地端口 目标地址 目标端口 [备注] [监听地址]"
-        echo "ssh-forward remove 本地端口"
+        echo "未知子命令: $1" >&2
+        usage >&2
+        exit 2
         ;;
 esac

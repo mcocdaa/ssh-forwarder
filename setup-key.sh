@@ -17,11 +17,11 @@ if [[ -n "$TARGET_HOST" ]]; then
     SSH_HOST="$TARGET_HOST"
 else
     if [[ ! -f "$CONF" ]]; then
-        echo "错误：配置文件不存在: $CONF，请先创建 forwards.conf 或传入 SSH_HOST 参数"
+        echo "错误：配置文件不存在: $CONF，请先创建 forwards.conf 或传入 SSH_HOST 参数" >&2
         exit 1
     fi
     mapfile -t SSH_HOSTS < <(sed -n 's/^SSH_HOST=//p' "$CONF" | awk '!seen[$0]++')
-    [[ ${#SSH_HOSTS[@]} -gt 0 ]] || { echo "错误：$CONF 缺少 SSH_HOST"; exit 1; }
+    [[ ${#SSH_HOSTS[@]} -gt 0 ]] || { echo "错误：$CONF 缺少 SSH_HOST" >&2; exit 1; }
     if (( ${#SSH_HOSTS[@]} == 1 )); then
         SSH_HOST="${SSH_HOSTS[0]}"
     else
@@ -33,7 +33,7 @@ else
         read -r -p "请选择 [1-$default_idx，默认 $default_idx (${SSH_HOSTS[$((default_idx - 1))]})]: " choice
         choice="${choice:-$default_idx}"
         if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > default_idx )); then
-            echo "错误：选择无效"
+            echo "错误：选择无效" >&2
             exit 1
         fi
         SSH_HOST="${SSH_HOSTS[$((choice - 1))]}"
@@ -50,7 +50,7 @@ fi
 
 read -r -p "key 文件名（如 id_myhost，将生成于 $SSH_DIR/）: " KEYFILE
 if [[ -z "$KEYFILE" || "$KEYFILE" == *"/"* || "$KEYFILE" == *"\\"* || "$KEYFILE" == "." || "$KEYFILE" == ".." || "$KEYFILE" =~ [[:space:]] ]]; then
-    echo "错误：文件名无效"
+    echo "错误：文件名无效" >&2
     exit 1
 fi
 
@@ -59,12 +59,12 @@ KEY="$SSH_DIR/$KEYFILE"
 mkdir -p "$SSH_DIR"
 chmod 700 "$SSH_DIR"
 
-[[ ! -e "$KEY" ]] || { echo "错误：$KEY 已存在"; exit 1; }
+[[ ! -e "$KEY" ]] || { echo "错误：$KEY 已存在" >&2; exit 1; }
 
 ssh-keygen -t ed25519 -N '' -C "$SSH_HOST" -f "$KEY"
 
 if ! ssh-copy-id -i "${KEY}.pub" "$SSH_HOST"; then
-    echo "错误：公钥部署失败。key 已生成，可手动: ssh-copy-id -i '${KEY}.pub' '$SSH_HOST'"
+    echo "错误：公钥部署失败。key 已生成，可手动: ssh-copy-id -i '${KEY}.pub' '$SSH_HOST'" >&2
     exit 1
 fi
 
