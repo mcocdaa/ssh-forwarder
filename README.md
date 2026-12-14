@@ -65,9 +65,11 @@ SSH_HOST=用户2@IP2
 
 ```bash
 ssh-forward list                                         # 查看转发规则
+ssh-forward list --json                                  # 以 JSON 输出转发规则
 ssh-forward add 8080 10.0.0.1 80 web                     # 添加规则（追加到当前末尾 SSH_HOST）
 ssh-forward add --host user@host 8081 127.0.0.1 8000 llm # 指定 SSH_HOST 添加规则（首次添加必填 --host）
-ssh-forward remove 8080                                  # 删除规则（也支持 del / delete）
+ssh-forward add --no-restart 8082 10.0.0.2 80 api        # 批量编辑时跳过自动重启服务
+ssh-forward remove 8080                                  # 删除规则（也支持 del / delete 及 --no-restart）
 ssh-forward status                                       # 服务状态
 ssh-forward logs                                         # 查看日志
 ```
